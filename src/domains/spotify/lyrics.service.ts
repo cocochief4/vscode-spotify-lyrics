@@ -6,7 +6,7 @@ import type {
   LrcLibTrack,
   SyncedLyrics
 } from './lyrics.types';
-import type { Track } from './spotify.types';
+import type { TrackInfo } from './spotify.types';
 
 export class LyricsService {
   private static instance: LyricsService;
@@ -27,47 +27,105 @@ export class LyricsService {
     return LyricsService.instance;
   }
 
+  // lyrics keyed by Spotify track id, so polling never refetches
+  private _cache = new Map<string, SyncedLyrics[]>();
+
+  // a lyric file timed for a different edit of the song (radio edit, remaster,
+  // live version...) is offset from the audio, so only accept close durations
+  private static readonly MAX_DURATION_DIFF_S = 3;
+
+  public async getLyricsForTrack(track: TrackInfo): Promise<SyncedLyrics[]> {
+    const cached = this._cache.get(track.trackId);
+    if (cached) {
+      return cached;
+    }
+    let lyrics: SyncedLyrics[] = [];
+    try {
+      lyrics = await this.fetchSyncedLyrics(track);
+    } catch {
+      lyrics = [];
+    }
+    // keep the cache small
+    if (this._cache.size > 50) {
+      this._cache.clear();
+    }
+    this._cache.set(track.trackId, lyrics);
+    return lyrics;
+  }
+
   public async fetchSyncedLyrics(
-    track: Omit<Track, 'lyrics' | 'progressMs'>
+    track: Omit<TrackInfo, 'trackId'>
   ): Promise<SyncedLyrics[]> {
     try {
-      let searchResults = await this.searchLyrics({
+      const durationS = track.durationMs / 1000;
+
+      // 1. exact match by signature (lrclib matches duration within ~2s)
+      const exact = await this.getExactLyrics({
         track_name: track.trackName,
         artist_name: track.artistName,
-        album_name: track.albumName
+        album_name: track.albumName,
+        duration: Math.round(durationS)
       });
+      if (exact?.syncedLyrics?.trim()) {
+        return this.parseSyncedLyrics(exact.syncedLyrics);
+      }
 
-      if (searchResults.length === 0) {
-        searchResults = await this.searchLyrics({
+      // 2. progressively looser searches
+      const queries = [
+        {
           track_name: track.trackName,
-          artist_name: track.artistName
-        });
+          artist_name: track.artistName,
+          album_name: track.albumName
+        },
+        { track_name: track.trackName, artist_name: track.artistName },
+        { q: `${track.trackName} ${track.artistName}` }
+      ];
+
+      const candidates: LrcLibTrack[] = [];
+      for (const query of queries) {
+        const results = (await this.searchLyrics(query)).filter(
+          (r) => r.syncedLyrics && r.syncedLyrics.trim() !== ''
+        );
+        candidates.push(...results);
+        if (
+          results.some(
+            (r) =>
+              Math.abs(r.duration - durationS) <=
+              LyricsService.MAX_DURATION_DIFF_S
+          )
+        ) {
+          break;
+        }
       }
 
-      if (searchResults.length === 0) {
-        searchResults = await this.searchLyrics({
-          q: `${track.trackName} ${track.artistName}`
-        });
-      }
-
-      if (searchResults.length === 0) {
-        throw new Error('No lyrics found for the specified track.');
-      }
-
-      // get the first track with synced lyrics
-      const trackWithSyncedLyrics = searchResults.find(
-        (result) => result.syncedLyrics && result.syncedLyrics.trim() !== ''
-      );
-
-      if (!trackWithSyncedLyrics) {
+      if (candidates.length === 0) {
         throw new Error('No synced lyrics found for the specified track.');
       }
 
-      return this.parseSyncedLyrics(trackWithSyncedLyrics.syncedLyrics);
+      // prefer the candidate whose duration is closest to Spotify's
+      const best = candidates.reduce((a, b) =>
+        Math.abs(b.duration - durationS) < Math.abs(a.duration - durationS)
+          ? b
+          : a
+      );
+
+      return this.parseSyncedLyrics(best.syncedLyrics);
     } catch (error) {
       const errorMessage =
         error instanceof Error ? error.message : 'Unknown error';
       throw new Error(`Failed to fetch lyrics: ${errorMessage}`);
+    }
+  }
+
+  private async getExactLyrics(
+    params: GetLyricsParams
+  ): Promise<LrcLibTrack | null> {
+    try {
+      const res = await this._httpClient.get<LrcLibTrack>('/get', { params });
+      return res.data ?? null;
+    } catch {
+      // 404 when there is no match
+      return null;
     }
   }
 
@@ -93,42 +151,49 @@ export class LyricsService {
     }
 
     const lines = syncedLyricsString
-      .split('\n')
+      .split(/\r?\n/)
       .filter((line) => line.trim() !== '');
 
-    const parsedLyrics: SyncedLyrics[] = [];
-
-    for (const line of lines) {
-      const parsed = this.parseLyricLine(line);
-      if (parsed) {
-        parsedLyrics.push(parsed);
-      }
+    // LRC [offset:+/-ms] tag: positive values make lyrics appear sooner
+    let offsetMs = 0;
+    const offsetLine = lines.find((l) => /^\[offset:\s*[+-]?\d+\s*\]/i.test(l));
+    if (offsetLine) {
+      offsetMs = parseInt(offsetLine.replace(/[^\d+-]/g, ''), 10) || 0;
     }
 
-    return parsedLyrics;
+    const parsedLyrics: SyncedLyrics[] = [];
+    for (const line of lines) {
+      parsedLyrics.push(...this.parseLyricLine(line, offsetMs));
+    }
+
+    return parsedLyrics.sort((a, b) => a.time - b.time);
   }
 
-  private parseLyricLine(line: string): SyncedLyrics | null {
-    // [00:00.00] first line
-    const lrcRegex = /^\[(\d{2}):(\d{2})\.(\d{2,3})\]\s*(.*)$/;
-    const match = line.match(lrcRegex);
+  // a line may carry several timestamps: [00:12.00][01:30.50] chorus
+  private parseLyricLine(line: string, offsetMs: number): SyncedLyrics[] {
+    const tagRegex = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+    const times: number[] = [];
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
 
-    if (!match) {
-      console.warn(`Failed to parse lyric line: "${line}"`);
-      return null;
+    while ((match = tagRegex.exec(line)) && match.index === lastIndex) {
+      const [, minutes, seconds, fraction = '0'] = match;
+      const ms = parseInt(fraction.padEnd(3, '0').substring(0, 3), 10);
+      times.push(
+        parseInt(minutes, 10) * 60 * 1000 + parseInt(seconds, 10) * 1000 + ms
+      );
+      lastIndex = tagRegex.lastIndex;
     }
 
-    const [, minutes, seconds, centiseconds, lyric] = match;
+    if (times.length === 0) {
+      // metadata tags like [ar:...] or malformed lines
+      return [];
+    }
 
-    // convert to ms
-    const timeInMs =
-      parseInt(minutes) * 60 * 1000 + // minutes to ms
-      parseInt(seconds) * 1000 + // seconds to ms
-      parseInt(centiseconds.padEnd(3, '0').substring(0, 3)); // centiseconds to ms
-
-    return {
-      time: timeInMs,
-      lyric: lyric.trim()
-    };
+    const lyric = line.slice(lastIndex).trim();
+    return times.map((time) => ({
+      time: Math.max(0, time - offsetMs),
+      lyric
+    }));
   }
 }

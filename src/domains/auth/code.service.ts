@@ -10,7 +10,7 @@ export class CodeService {
   private static instance: CodeService;
   private _context: vscode.ExtensionContext;
 
-  private readonly clientId: string = '6473c5d6efdb48c297a51352589eb992';
+  private readonly clientId: string = '716185603b7c4050a0b47ade75880cf8';
   private readonly redirectUri: string =
     'vscode://josearron.spotify-lyrics/auth-callback';
   private readonly scopes: string =

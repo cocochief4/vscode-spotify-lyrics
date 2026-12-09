@@ -19,7 +19,8 @@
   .loader {
     width: 48px;
     height: 48px;
-    border: 5px solid var(--spotify-green);
+    border: 5px solid
+      var(--vscode-progressBar-background, var(--spotify-green));
     border-top-color: transparent;
     border-radius: 50%;
     display: inline-block;

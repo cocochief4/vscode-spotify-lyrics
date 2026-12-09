@@ -1,8 +1,7 @@
 import * as vscode from 'vscode';
 import axios, { type AxiosInstance } from 'axios';
 import { getStore } from '../../store/store';
-import type { SpotifyTrack, Track } from './spotify.types';
-import { LyricsService } from './lyrics.service';
+import type { PlaybackSample, SpotifyTrack } from './spotify.types';
 
 // TODO: add support for basic playback controls (play, pause, next, previous)
 
@@ -10,11 +9,9 @@ export class SpotifyService {
   private static instance: SpotifyService;
   private _context: vscode.ExtensionContext;
   private _httpClient: AxiosInstance;
-  private _lyricsService: LyricsService;
 
   private constructor(context: vscode.ExtensionContext) {
     this._context = context;
-    this._lyricsService = LyricsService.getInstance(context);
     this._httpClient = axios.create({
       baseURL: 'https://api.spotify.com/v1'
     });
@@ -55,30 +52,31 @@ export class SpotifyService {
     });
   }
 
-  // get user's currently playing track
-  public async getCurrentTrack(): Promise<Track> {
-    return (async () => {
-      const data = await this.makeAuthenticatedRequest<SpotifyTrack>(
-        '/me/player/currently-playing'
-      );
+  // read the current playback state, measuring the request round-trip so
+  // callers can compensate for network latency.
+  // returns null when nothing (or a non-track item, e.g. an ad) is playing
+  public async getPlaybackSample(): Promise<PlaybackSample | null> {
+    const sentAt = Date.now();
+    const data = await this.makeAuthenticatedRequest<SpotifyTrack | ''>(
+      '/me/player/currently-playing'
+    );
+    const receivedAt = Date.now();
 
-      const lyrics = await this._lyricsService.fetchSyncedLyrics({
-        trackName: data.item.name,
-        artistName: data.item.artists[0].name,
-        albumName: data.item.album.name,
-        durationMs: data.item.duration_ms
-      });
+    // 204 No Content -> empty body
+    if (!data || !data.item || data.currently_playing_type !== 'track') {
+      return null;
+    }
 
-      return {
-        trackName: data.item.name,
-        artistName: data.item.artists[0].name,
-        albumName: data.item.album.name,
-        durationMs: data.item.duration_ms,
-        lyrics: lyrics,
-        progressMs: data.progress_ms
-      };
-    })().catch((error) => {
-      throw new Error(`Failed to get current track: ${error.message}`);
-    });
+    return {
+      trackId: data.item.id ?? data.item.uri ?? data.item.name,
+      trackName: data.item.name,
+      artistName: data.item.artists[0]?.name ?? '',
+      albumName: data.item.album?.name ?? '',
+      durationMs: data.item.duration_ms,
+      progressMs: data.progress_ms ?? 0,
+      isPlaying: data.is_playing,
+      rttMs: receivedAt - sentAt,
+      receivedAt
+    };
   }
 }

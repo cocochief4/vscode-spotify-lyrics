@@ -1,12 +1,32 @@
 import type { SyncedLyrics } from './lyrics.types';
 
-export interface Track {
+export interface TrackInfo {
+  trackId: string;
   trackName: string;
   artistName: string;
   albumName: string;
   durationMs: number;
+}
+
+// payload sent from the extension host to the webview on every poll
+export interface Track extends TrackInfo {
   lyrics: SyncedLyrics[];
+  // playback position estimated for the moment the message is posted
+  // (already compensated for network latency and processing time)
   progressMs: number;
+  isPlaying: boolean;
+  // round-trip time of the Spotify request this sample came from,
+  // used by the webview to weigh how much to trust the sample
+  rttMs: number;
+}
+
+// raw playback sample read from the Spotify API
+export interface PlaybackSample extends TrackInfo {
+  progressMs: number;
+  isPlaying: boolean;
+  rttMs: number;
+  // Date.now() when the response arrived
+  receivedAt: number;
 }
 
 export interface SpotifyTrack {

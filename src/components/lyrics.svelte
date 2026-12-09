@@ -2,139 +2,133 @@
   import { get } from 'svelte/store';
   import { vsCodeApi } from './api';
   import { MESSAGES } from '../constants';
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
   import type { Track } from '../domains/spotify/spotify.types';
   import type { SyncedLyrics } from '../domains/spotify/lyrics.types';
+  import { PlaybackClock, findLyricIndex } from './playback-clock';
 
-  export let currentTrack: Track | null = null;
-
+  let currentTrack: Track | null = null;
   let lyrics: SyncedLyrics[] = [];
+  let lyricTimes: number[] = [];
   let currentLyricIndex: number = -1;
-  let startTime: number = 0;
-  let initialProgress: number = 0;
+  let syncOffsetMs = 0;
+  let hasReceivedTrack = false;
+
   let animationFrameId: number | null = null;
   let lyricsContainer: HTMLDivElement;
 
+  const clock = new PlaybackClock();
   const api = get(vsCodeApi);
 
-  function startLyricSync(progressMs: number) {
-    if (animationFrameId) {
-      cancelAnimationFrame(animationFrameId);
-    }
+  function handleTrack(track: Track | null) {
+    hasReceivedTrack = true;
 
-    // init
-    startTime = performance.now(); // current time in ms
-    initialProgress = progressMs;
-
-    updateLyrics();
-  }
-
-  function updateLyrics() {
-    if (!currentTrack || lyrics.length === 0) {
+    if (!track) {
+      currentTrack = null;
+      lyrics = [];
+      lyricTimes = [];
+      currentLyricIndex = -1;
+      clock.reset();
+      stopLoop();
       return;
     }
 
-    // calculate current playback position
-    const elapsed = performance.now() - startTime;
-    const currentProgress = initialProgress + elapsed;
+    const isNewTrack = !currentTrack || currentTrack.trackId !== track.trackId;
+    currentTrack = track;
 
-    // set current line lyric
-    let newIndex = -1;
-    for (let i = lyrics.length - 1; i >= 0; i--) {
-      if (currentProgress >= lyrics[i].time) {
-        newIndex = i;
-        break;
-      }
+    if (isNewTrack) {
+      // skipped / new song: swap lyrics and restart the clock from scratch
+      lyrics = track.lyrics ?? [];
+      lyricTimes = lyrics.map((l) => l.time);
+      currentLyricIndex = -1;
+      clock.reset();
+      tick().then(() => lyricsContainer?.scrollTo({ top: 0 }));
     }
 
-    // update style if changed
+    clock.update({
+      progressMs: track.progressMs,
+      isPlaying: track.isPlaying,
+      rttMs: track.rttMs
+    });
+
+    startLoop();
+  }
+
+  function startLoop() {
+    if (animationFrameId === null) {
+      animationFrameId = requestAnimationFrame(updateLyrics);
+    }
+  }
+
+  function stopLoop() {
+    if (animationFrameId !== null) {
+      cancelAnimationFrame(animationFrameId);
+      animationFrameId = null;
+    }
+  }
+
+  function updateLyrics() {
+    animationFrameId = null;
+    if (!currentTrack || lyricTimes.length === 0) {
+      return;
+    }
+
+    const progress = clock.position() + syncOffsetMs;
+    const newIndex = findLyricIndex(lyricTimes, progress);
+
     if (newIndex !== currentLyricIndex) {
       currentLyricIndex = newIndex;
-      updateLyricClasses();
       scrollToCurrentLyric();
     }
 
-    // continue
     animationFrameId = requestAnimationFrame(updateLyrics);
-  }
-
-  function updateLyricClasses() {
-    if (!lyricsContainer) return;
-
-    const lyricsContent = lyricsContainer.querySelector('.lyrics-content');
-    if (!lyricsContent) return;
-
-    Array.from(lyricsContent.children).forEach((element, index) => {
-      const lyricElement = element as HTMLElement;
-      lyricElement.classList.remove('current', 'upcoming', 'past');
-
-      if (index === currentLyricIndex) {
-        lyricElement.classList.add('current');
-      } else if (index > currentLyricIndex) {
-        lyricElement.classList.add('upcoming');
-      } else {
-        lyricElement.classList.add('past');
-      }
-    });
   }
 
   function scrollToCurrentLyric() {
     if (currentLyricIndex < 0 || !lyricsContainer) return;
 
     const currentElement = lyricsContainer.querySelector(
-      `[data-index=\"${currentLyricIndex}\"]`
-    ) as HTMLElement;
+      `[data-index="${currentLyricIndex}"]`
+    ) as HTMLElement | null;
 
     if (currentElement) {
-      // calculate scroll position to center the current lyric
+      // center the current lyric
       const containerHeight = lyricsContainer.clientHeight;
-      const elementTop = currentElement.offsetTop;
-      const elementHeight = currentElement.offsetHeight;
       const scrollPosition =
-        elementTop - containerHeight / 2 + elementHeight / 2;
+        currentElement.offsetTop -
+        containerHeight / 2 +
+        currentElement.offsetHeight / 2;
 
-      lyricsContainer.scrollTo({
-        top: scrollPosition,
-        behavior: 'smooth'
-      });
+      lyricsContainer.scrollTo({ top: scrollPosition, behavior: 'smooth' });
     }
   }
 
-  function getLyricClass(index: number): string {
-    if (index === currentLyricIndex) {
-      return 'lyric-line current';
-    } else if (index > currentLyricIndex) {
-      return 'lyric-line upcoming';
-    } else {
-      return 'lyric-line past';
+  function getLyricClass(index: number, current: number): string {
+    if (index === current) return 'lyric-line current';
+    if (index > current) return 'lyric-line upcoming';
+    return 'lyric-line past';
+  }
+
+  function onMessage(event: MessageEvent) {
+    const message = event.data;
+    switch (message.type) {
+      case MESSAGES.SEND_TRACK:
+        handleTrack(message.track as Track | null);
+        break;
+      case MESSAGES.SEND_SETTINGS:
+        syncOffsetMs = Number(message.syncOffsetMs) || 0;
+        break;
     }
   }
 
   onMount(() => {
-    window.addEventListener('message', (event) => {
-      const message = event.data;
-      switch (message.type) {
-        case MESSAGES.SEND_TRACK:
-          currentTrack = message.track as Track;
-          lyrics = message.track.lyrics;
-          currentLyricIndex = -1;
-
-          if (currentTrack && lyrics.length > 0) {
-            startLyricSync(currentTrack.progressMs);
-          }
-          break;
-      }
-    });
-
-    api.postMessage({
-      type: MESSAGES.REQ_TRACK
-    });
+    window.addEventListener('message', onMessage);
+    api.postMessage({ type: MESSAGES.REQ_TRACK });
   });
 
   onDestroy(() => {
-    if (animationFrameId) {
-      cancelAnimationFrame(animationFrameId);
-    }
+    window.removeEventListener('message', onMessage);
+    stopLoop();
   });
 </script>
 
@@ -145,29 +139,45 @@
       <h2 class="track-artist">by {currentTrack.artistName}</h2>
     </div>
 
-    <div class="lyrics-container" bind:this={lyricsContainer}>
-      <div class="lyrics-content">
-        {#each lyrics as line, index}
-          <div class={getLyricClass(index)} data-index={index}>
-            {line.lyric}
-          </div>
-        {/each}
+    {#if lyrics.length > 0}
+      <div class="lyrics-container" bind:this={lyricsContainer}>
+        <div class="lyrics-content">
+          {#each lyrics as line, index}
+            <div
+              class={getLyricClass(index, currentLyricIndex)}
+              data-index={index}
+            >
+              {line.lyric || '♪'}
+            </div>
+          {/each}
+        </div>
       </div>
-    </div>
+    {:else}
+      <div class="no-track">
+        <p>No synced lyrics found</p>
+        <p class="subtitle">Couldn't find time-synced lyrics for this song</p>
+      </div>
+    {/if}
   {:else}
     <div class="no-track">
-      <p>No track currently playing</p>
-      <p class="subtitle">Start playing a song on Spotify to see lyrics here</p>
+      <p>{hasReceivedTrack ? 'No track currently playing' : 'Loading…'}</p>
+      {#if hasReceivedTrack}
+        <p class="subtitle">
+          Start playing a song on Spotify to see lyrics here
+        </p>
+      {/if}
     </div>
   {/if}
 </div>
 
 <style>
+  /* All colors come from the active VS Code theme (--vscode-* variables are
+     injected into the webview and update live when the theme changes). */
   .lyrics-display {
     width: 100%;
     height: 100vh;
-    background: #1f2428;
-    color: #e8e8e8;
+    background: transparent;
+    color: var(--vscode-sideBar-foreground, var(--vscode-foreground));
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -176,8 +186,11 @@
   .track-header {
     padding: var(--spacing-xl) var(--spacing-lg) var(--spacing-lg);
     text-align: center;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-    background: rgba(0, 0, 0, 0.2);
+    border-bottom: 1px solid
+      var(
+        --vscode-sideBarSectionHeader-border,
+        var(--vscode-panel-border, transparent)
+      );
     flex-shrink: 0;
   }
 
@@ -185,8 +198,7 @@
     font-size: 2rem;
     font-weight: 700;
     margin: 0 0 var(--spacing-sm) 0;
-    color: #ffffff;
-    text-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
+    color: var(--vscode-sideBarTitle-foreground, var(--vscode-foreground));
     line-height: 1.2;
   }
 
@@ -194,8 +206,7 @@
     font-size: 1.2rem;
     font-weight: 400;
     margin: 0;
-    color: #d0d0d0;
-    opacity: 0.9;
+    color: var(--vscode-descriptionForeground);
   }
 
   .lyrics-container {
@@ -218,21 +229,20 @@
     font-size: 2rem;
     line-height: 1.5;
     font-weight: 700;
-    color: #e8e8e8;
+    color: var(--vscode-sideBar-foreground, var(--vscode-foreground));
     padding: var(--spacing-md) 0;
     text-align: left;
     word-wrap: break-word;
-    transition: all var(--transition-normal);
+    transition:
+      opacity var(--transition-normal),
+      color var(--transition-normal);
     opacity: 0.5;
-    font-family:
-      -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-family: var(--vscode-font-family);
     letter-spacing: -0.02em;
-    cursor: pointer;
-    text-decoration: none;
   }
 
   .lyric-line.current {
-    color: #ffffff;
+    color: var(--vscode-textLink-foreground, var(--vscode-foreground));
     opacity: 1;
   }
 
@@ -241,31 +251,40 @@
   }
 
   .lyric-line.past {
-    opacity: 0.2;
+    opacity: 0.25;
   }
 
-  .lyric-line:hover {
-    color: #ffffff;
+  /* high contrast themes: rely on borders rather than faded text */
+  :global(body.vscode-high-contrast) .lyric-line,
+  :global(body.vscode-high-contrast-light) .lyric-line {
+    opacity: 0.8;
+  }
+
+  :global(body.vscode-high-contrast) .lyric-line.current,
+  :global(body.vscode-high-contrast-light) .lyric-line.current {
     opacity: 1;
-    text-decoration: underline;
+    outline: 1px solid var(--vscode-contrastActiveBorder);
+    outline-offset: 2px;
   }
 
-  /* Custom scrollbar styling */
   .lyrics-container::-webkit-scrollbar {
-    width: 8px;
+    width: 10px;
   }
 
   .lyrics-container::-webkit-scrollbar-track {
-    background: rgba(0, 0, 0, 0.2);
+    background: transparent;
   }
 
   .lyrics-container::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.3);
-    border-radius: 4px;
+    background: var(--vscode-scrollbarSlider-background);
   }
 
   .lyrics-container::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 255, 255, 0.5);
+    background: var(--vscode-scrollbarSlider-hoverBackground);
+  }
+
+  .lyrics-container::-webkit-scrollbar-thumb:active {
+    background: var(--vscode-scrollbarSlider-activeBackground);
   }
 
   .no-track {
@@ -281,14 +300,13 @@
   .no-track p {
     font-size: 1.5rem;
     margin: 0 0 var(--spacing-sm) 0;
-    color: #ffffff;
+    color: var(--vscode-foreground);
     font-weight: 500;
   }
 
   .no-track .subtitle {
     font-size: 1rem;
-    color: #d0d0d0;
-    opacity: 0.8;
+    color: var(--vscode-descriptionForeground);
     font-weight: 400;
   }
 

@@ -12,7 +12,12 @@ body {
   font-size: var(--vscode-font-size);
   font-weight: var(--vscode-font-weight);
   font-family: var(--vscode-font-family);
-  background-color: var(--vscode-editor-background);
+  /* the view lives in the side bar, so match the side bar (not the editor) */
+  color: var(--vscode-sideBar-foreground, var(--vscode-foreground));
+  background-color: var(
+    --vscode-sideBar-background,
+    var(--vscode-editor-background)
+  );
 }
 
 ol,

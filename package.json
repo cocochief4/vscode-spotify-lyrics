@@ -27,6 +27,23 @@
         "command": "spotify-lyrics.login",
         "title": "Login to Spotify",
         "category": "Spotify Lyrics"
+      },
+      {
+        "command": "spotify-lyrics.syncEarlier",
+        "title": "Show Lyrics Earlier",
+        "category": "Spotify Lyrics",
+        "icon": "$(arrow-up)"
+      },
+      {
+        "command": "spotify-lyrics.syncLater",
+        "title": "Show Lyrics Later",
+        "category": "Spotify Lyrics",
+        "icon": "$(arrow-down)"
+      },
+      {
+        "command": "spotify-lyrics.syncReset",
+        "title": "Reset Lyric Sync Offset",
+        "category": "Spotify Lyrics"
       }
     ],
     "viewsContainers": {
@@ -46,6 +63,32 @@
           "name": "Now Playing",
           "icon": "media/images/icon.svg",
           "visibility": "visible"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Spotify Lyrics",
+      "properties": {
+        "spotifyLyrics.syncOffsetMs": {
+          "type": "number",
+          "default": 0,
+          "minimum": -5000,
+          "maximum": 5000,
+          "markdownDescription": "Manual lyric sync offset in milliseconds, applied on top of the automatic latency correction. Positive values show lyrics **earlier**, negative values show them later. Use the *Show Lyrics Earlier/Later* commands to nudge it."
+        }
+      }
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "spotify-lyrics.syncEarlier",
+          "when": "view == spotify-lyrics.view",
+          "group": "navigation@1"
+        },
+        {
+          "command": "spotify-lyrics.syncLater",
+          "when": "view == spotify-lyrics.view",
+          "group": "navigation@2"
         }
       ]
     }
